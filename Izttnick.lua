@@ -1,5 +1,5 @@
 -- IZ | Rayfield Edition (Violence District)
--- Press 'K' to Open / Close UI | 'Y' to Toggle Camera FOV | 'P' to Toggle Fullbright | 'G' Cycle All Gens
+-- Press 'K' to Open / Close UI | 'Y' to Toggle Camera FOV | 'P' to Toggle Fullbright | 'G' Cycle All Gens | 'F' Toggle Auto Distant
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -42,7 +42,8 @@ local WAYPOINTS_FILE = "IzttNickHub_Waypoints.json"
 local keybinds = {
 	Fly = Enum.KeyCode.T,
 	Noclip = Enum.KeyCode.N,
-	CycleAllGens = Enum.KeyCode.G
+	CycleAllGens = Enum.KeyCode.G,
+	AutoDistant = Enum.KeyCode.F
 }
 
 local savedWaypoints = {}
@@ -125,11 +126,14 @@ local normalGravity = workspace.Gravity
 local alwaysFastVaultEnabled = true
 local fastVaultAnimSpeed = 4.5
 local autoDistantEnabled = true
+local autoDistantToggle = nil
 local autoDistantMinRange = 1
 local autoDistantMaxRange = 30
 local autoDistantDropDepth = 5.5
 local autoDistantRiseOffset = 3.2
 local baseWalkSpeed = 16
+local zombieWalkEnabled = false
+local moonwalkEnabled = false
 
 local hitboxExpanderEnabled = false
 local hitboxSize = 5
@@ -142,6 +146,7 @@ local rainbowCrosshair = false
 local silentAimEnabled = false
 local silentAimThroughWalls = true
 local silentAimFov = 220
+local silentAimMaxRange = 100
 local silentAimPart = "Head"
 
 local fullbrightEnabled = false
@@ -678,7 +683,6 @@ local function removeWorldESPLabel(obj)
 	end
 end
 
--- NPC-style label for map hazards and NPC zombies (name + distance).
 local function updateWorldObjectESP(obj, currentRoot, enabled, labelText, color)
 	if not obj or not obj.Parent or not currentRoot then
 		removeWorldESPLabel(obj)
@@ -936,6 +940,17 @@ local function bringCharacterAboveGround(currentRoot, currentHum)
 	currentRoot.CFrame = CFrame.new(currentRoot.Position.X, targetY, currentRoot.Position.Z) * CFrame.Angles(0, yRot, zRot)
 end
 
+local function setAutoDistant(enabled)
+	autoDistantEnabled = enabled and true or false
+	if not autoDistantEnabled then
+		local currentRoot = getRoot()
+		local currentHum = humanoid or (character and character:FindFirstChildOfClass("Humanoid"))
+		if currentRoot and currentHum then
+			bringCharacterAboveGround(currentRoot, currentHum)
+		end
+	end
+end
+
 RunService.Heartbeat:Connect(function(dt)
 	local currentRoot = getRoot()
 	local currentHum = humanoid or (character and character:FindFirstChildOfClass("Humanoid"))
@@ -950,14 +965,28 @@ RunService.Heartbeat:Connect(function(dt)
 		baseWalkSpeed = currentHum.WalkSpeed
 	end
 
-	-- Fast Climb/Vault: the game still requires the player to press Space.
-	-- This only speeds up an active climb/vault animation; it never jumps for the player.
 	if alwaysFastVaultEnabled and not flying and not isUndergroundByAutoDistant then
 		speedUpVaultAnimations(character or LP.Character)
 	end
 
+	-- Zombie Walk: subtle shambling tilt/bob while moving on ground
+	if zombieWalkEnabled and not flying and not isUndergroundByAutoDistant then
+		local moveMag = currentHum.MoveDirection.Magnitude
+		if moveMag > 0.05 and currentHum.FloorMaterial ~= Enum.Material.Air then
+			local sway = math.sin(os.clock() * 8) * 0.06
+			currentRoot.CFrame = currentRoot.CFrame * CFrame.Angles(0.08, sway, sway * 0.5)
+		end
+	end
 
-	-- Auto Distant: fall inside ground when Killer is inside range, rise back outside ground when outside range
+	-- Moonwalk: slides character backward along MoveDirection while keeping facing direction
+	if moonwalkEnabled and not flying and not isUndergroundByAutoDistant then
+		local moveDir = currentHum.MoveDirection
+		if moveDir.Magnitude > 0.05 and currentHum.FloorMaterial ~= Enum.Material.Air then
+			local slideOffset = -moveDir.Unit * (currentHum.WalkSpeed * dt * 0.45)
+			currentRoot.CFrame = currentRoot.CFrame + slideOffset
+		end
+	end
+
 	if autoDistantEnabled and not flying then
 		local killerRoot, dist = getNearestKillerInRange(currentRoot, autoDistantMinRange, autoDistantMaxRange)
 		if killerRoot and dist <= autoDistantMaxRange then
@@ -1131,13 +1160,15 @@ end)
 -- =====================================================================
 -- SILENT AIM (SHOOT KILLER THROUGH WALL)
 -- =====================================================================
-local function getKillerTarget(maxFov, partName, allowThroughWall)
+local function getKillerTarget(maxFov, partName, allowThroughWall, maxRange)
 	local cam = workspace.CurrentCamera or Camera
 	if not cam then return nil end
 
 	local closestPart = nil
 	local shortestDist = maxFov or 220
 	local mousePos = UIS:GetMouseLocation()
+	local myRoot = getRoot()
+	local rangeLimit = maxRange or silentAimMaxRange
 
 	for _, player in ipairs(Players:GetPlayers()) do
 		if player == LP then continue end
@@ -1155,6 +1186,10 @@ local function getKillerTarget(maxFov, partName, allowThroughWall)
 			or char:FindFirstChild("UpperTorso")
 
 		if not targetPart then continue end
+
+		if myRoot and rangeLimit and (targetPart.Position - myRoot.Position).Magnitude > rangeLimit then
+			continue
+		end
 
 		if not allowThroughWall then
 			local origin = cam.CFrame.Position
@@ -1185,7 +1220,7 @@ pcall(function()
 	oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
 		local method = getnamecallmethod()
 		if silentAimEnabled and not checkcaller() then
-			local targetPart = getKillerTarget(silentAimFov, silentAimPart, silentAimThroughWalls)
+			local targetPart = getKillerTarget(silentAimFov, silentAimPart, silentAimThroughWalls, silentAimMaxRange)
 			if targetPart then
 				local args = {...}
 				if method == "FireServer" or method == "InvokeServer" then
@@ -1254,17 +1289,35 @@ RunService.Stepped:Connect(function()
 	end
 end)
 
+-- Killer-only Hitbox Expander with clean restoration
+local originalHitboxProps = {}
+
 RunService.Heartbeat:Connect(function()
-	if hitboxExpanderEnabled then
-		for _, player in ipairs(Players:GetPlayers()) do
-			if player ~= LP and player.Character then
-				local rootPart = player.Character:FindFirstChild("HumanoidRootPart")
-				if rootPart then
-					rootPart.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
-					rootPart.Transparency = 0.7
-					rootPart.CanCollide = false
-				end
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == LP then continue end
+		local char = player.Character
+		local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+		if not rootPart then continue end
+
+		local isKiller = player.Team and player.Team.Name == "Killer"
+
+		if hitboxExpanderEnabled and isKiller then
+			if not originalHitboxProps[rootPart] then
+				originalHitboxProps[rootPart] = {
+					Size = rootPart.Size,
+					Transparency = rootPart.Transparency,
+					CanCollide = rootPart.CanCollide
+				}
 			end
+			rootPart.Size = Vector3.new(hitboxSize, hitboxSize, hitboxSize)
+			rootPart.Transparency = 0.7
+			rootPart.CanCollide = false
+		elseif originalHitboxProps[rootPart] then
+			local orig = originalHitboxProps[rootPart]
+			rootPart.Size = orig.Size
+			rootPart.Transparency = orig.Transparency
+			rootPart.CanCollide = orig.CanCollide
+			originalHitboxProps[rootPart] = nil
 		end
 	end
 end)
@@ -1289,6 +1342,23 @@ Main:CreateToggle({
 	end
 })
 
+Main:CreateToggle({
+	Name = "Zombie Walk",
+	CurrentValue = false,
+	Flag = "ZombieWalkToggle",
+	Callback = function(value)
+		zombieWalkEnabled = value
+	end
+})
+
+Main:CreateToggle({
+	Name = "Moonwalk",
+	CurrentValue = false,
+	Flag = "MoonwalkToggle",
+	Callback = function(value)
+		moonwalkEnabled = value
+	end
+})
 
 Main:CreateToggle({
 	Name = "Infinite Jump",
@@ -1299,13 +1369,12 @@ Main:CreateToggle({
 	end
 })
 
-
-Main:CreateToggle({
-	Name = "Auto Distant (Killer 1 - 100 Studs)",
+autoDistantToggle = Main:CreateToggle({
+	Name = "Auto Distant (Killer 1 - 100 Studs) [F]",
 	CurrentValue = true,
 	Flag = "AutoDistantToggle",
 	Callback = function(value)
-		autoDistantEnabled = value
+		setAutoDistant(value)
 	end
 })
 
@@ -1559,6 +1628,18 @@ Combat:CreateSlider({
 	end
 })
 
+Combat:CreateSlider({
+	Name = "Silent Aim Max Range",
+	Range = {1, 100},
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = 100,
+	Flag = "SilentAimRangeSlider",
+	Callback = function(value)
+		silentAimMaxRange = value
+	end
+})
+
 Combat:CreateSection("Auto Aim (Hold Right-Click)")
 Combat:CreateToggle({
 	Name = "Enable Auto Aim",
@@ -1614,15 +1695,15 @@ Combat:CreateToggle({
 
 Combat:CreateSection("Hitbox Modification")
 Combat:CreateToggle({
-	Name = "Hitbox Expander",
+	Name = "Killer Hitbox Expander",
 	CurrentValue = false,
 	Flag = "HitboxExpanderToggle",
 	Callback = function(value) hitboxExpanderEnabled = value end
 })
 
 Combat:CreateSlider({
-	Name = "Hitbox Size",
-	Range = {2, 20},
+	Name = "Killer Hitbox Size",
+	Range = {1, 100},
 	Increment = 1,
 	Suffix = " studs",
 	CurrentValue = 5,
@@ -1921,7 +2002,6 @@ fullbrightToggle = Visuals:CreateToggle({
 	end
 })
 
-
 Visuals:CreateSlider({
 	Name = "Custom Clock Time",
 	Range = {0, 24},
@@ -2029,6 +2109,12 @@ local selectedPlayerName = nil
 local followEnabled = false
 local followConnection = nil
 local spectateEnabled = false
+
+local bringLoopEnabled = false
+local bringLoopConnection = nil
+local bringAllEnabled = false
+local bringAllConnection = nil
+local bringDistance = 4
 
 local dropOutMapDepth = 35
 local dropLoopEnabled = false
@@ -2201,6 +2287,92 @@ TeleportTab:CreateToggle({
 			end
 		else
 			if humanoid then Camera.CameraSubject = humanoid end
+		end
+	end
+})
+
+TeleportTab:CreateSection("Bring Players Near Me")
+TeleportTab:CreateSlider({
+	Name = "Bring Distance in Front of Me",
+	Range = {2, 15},
+	Increment = 1,
+	Suffix = " studs",
+	CurrentValue = 4,
+	Flag = "BringDistanceSlider",
+	Callback = function(value)
+		bringDistance = value
+	end
+})
+
+TeleportTab:CreateButton({
+	Name = "Bring Selected Player Near Me",
+	Callback = function()
+		if not selectedPlayerName or selectedPlayerName == "" or selectedPlayerName == "No Players" then
+			Notify("Bring Error", "Please select a player first.", 3)
+			return
+		end
+		local targetPlayer = Players:FindFirstChild(selectedPlayerName)
+		local myRoot = getRoot()
+		if targetPlayer and myRoot then
+			local targetCF = myRoot.CFrame * CFrame.new(0, 0, -bringDistance)
+			if movePlayerCharacterTo(targetPlayer, targetCF) then
+				Notify("Bring Player", "Brought " .. selectedPlayerName .. " near you.", 2.5)
+			else
+				Notify("Bring Error", "Target player missing character.", 3)
+			end
+		end
+	end
+})
+
+TeleportTab:CreateToggle({
+	Name = "Loop Bring Selected Player Near Me",
+	CurrentValue = false,
+	Flag = "LoopBringPlayerToggle",
+	Callback = function(value)
+		bringLoopEnabled = value
+		if bringLoopConnection then
+			bringLoopConnection:Disconnect()
+			bringLoopConnection = nil
+		end
+		if bringLoopEnabled then
+			bringLoopConnection = RunService.Heartbeat:Connect(function()
+				if not bringLoopEnabled or not selectedPlayerName then return end
+				local targetPlayer = Players:FindFirstChild(selectedPlayerName)
+				local myRoot = getRoot()
+				if targetPlayer and myRoot then
+					local targetCF = myRoot.CFrame * CFrame.new(0, 0, -bringDistance)
+					movePlayerCharacterTo(targetPlayer, targetCF)
+				end
+			end)
+		end
+	end
+})
+
+TeleportTab:CreateToggle({
+	Name = "Loop Bring All Players Near Me",
+	CurrentValue = false,
+	Flag = "LoopBringAllToggle",
+	Callback = function(value)
+		bringAllEnabled = value
+		if bringAllConnection then
+			bringAllConnection:Disconnect()
+			bringAllConnection = nil
+		end
+		if bringAllEnabled then
+			bringAllConnection = RunService.Heartbeat:Connect(function()
+				if not bringAllEnabled then return end
+				local myRoot = getRoot()
+				if not myRoot then return end
+				local index = 0
+				for _, player in ipairs(Players:GetPlayers()) do
+					if player ~= LP and player.Character then
+						index += 1
+						local spreadX = ((index % 3) - 1) * 2
+						local targetCF = myRoot.CFrame * CFrame.new(spreadX, 0, -bringDistance)
+						movePlayerCharacterTo(player, targetCF)
+					end
+				end
+			end)
 		end
 	end
 })
@@ -2536,6 +2708,21 @@ KeybindTab:CreateButton({
 	end
 })
 
+KeybindTab:CreateButton({
+	Name = "Change Auto Distant Key (Current: " .. tostring(keybinds.AutoDistant.Name) .. ")",
+	Callback = function()
+		Notify("Keybind Listener", "Press any key now...", 2)
+		local conn
+		conn = UIS.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.Keyboard then
+				keybinds.AutoDistant = input.KeyCode
+				Notify("Keybind Bound", "Auto Distant is now bound to " .. tostring(input.KeyCode.Name), 3)
+				conn:Disconnect()
+			end
+		end)
+	end
+})
+
 -- =====================================================================
 -- GLOBAL KEYBIND & MOUSE HANDLERS
 -- =====================================================================
@@ -2547,6 +2734,10 @@ UIS.InputBegan:Connect(function(input, processed)
 		noclipEnabled = not noclipEnabled
 	elseif input.KeyCode == keybinds.CycleAllGens then
 		toggleCycleAllGenerators()
+	elseif input.KeyCode == keybinds.AutoDistant then
+		setAutoDistant(not autoDistantEnabled)
+		if autoDistantToggle then autoDistantToggle:Set(autoDistantEnabled) end
+		Notify("Auto Distant", autoDistantEnabled and ("ON (" .. keybinds.AutoDistant.Name .. " to turn off)") or ("OFF (" .. keybinds.AutoDistant.Name .. " to turn on)"), 2)
 	elseif input.KeyCode == Enum.KeyCode.P then
 		setFullbright(not fullbrightEnabled)
 		if fullbrightToggle then fullbrightToggle:Set(fullbrightEnabled) end
@@ -2562,4 +2753,7 @@ UIS.InputEnded:Connect(function(input)
 	end
 end)
 
-Notify("IZ Loaded", "Rayfield UI ready! K = Hub, Y = FOV, P = Fullbright, G = Cycle Gens.", 4)
+Notify("IZ Loaded", "Rayfield UI ready! K = Hub, F = Auto Distant, Y = FOV, P = Fullbright, G = Cycle Gens.", 4)
+```[cite: 1]
+
+<FollowUp label="Want me to add a keybind to trigger Bring Selected Player Near Me instantly?" query="Yes, add a rebindable hotkey in Izttnick.lua to bring the selected player near me."/>
